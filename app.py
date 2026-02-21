@@ -42,34 +42,27 @@ def get_llm():
     return ChatOllama(model="phi3", temperature=0)
 
 
-@st.cache_data
-def get_schema():
-    inspector = inspect(engine)
-    schema_info = ""
-
-    for table in inspector.get_table_names():
-        schema_info += f"\nTable: {table}\nColumns:\n"
-        for col in inspector.get_columns(table):
-            schema_info += f"- {col['name']}\n"
-
-    return schema_info
-
-
 engine = get_engine()
 llm = get_llm()
-schema_info = get_schema()
 
 # -----------------------------
-# Sidebar
+# Sidebar - Database Explorer
 # -----------------------------
-st.sidebar.title("📂 Database Tables")
 inspector = inspect(engine)
 tables = inspector.get_table_names()
 
-for table in tables:
-    with st.sidebar.expander(table):
-        for col in inspector.get_columns(table):
-            st.write(f"- {col['name']}")
+if not tables:
+    st.error("No tables found in database.")
+    st.stop()
+
+st.sidebar.title("📂 Database Explorer")
+
+selected_table = st.sidebar.selectbox("Select Table", tables)
+columns = inspector.get_columns(selected_table)
+
+with st.sidebar.expander(f"📄 Columns in {selected_table}", expanded=True):
+    for col in columns:
+        st.write(f"- {col['name']} ({col['type']})")
 
 # -----------------------------
 # Session State
@@ -108,6 +101,14 @@ def optimize_query(sql_query):
     return sql_query
 
 
+def detect_tables_in_query(user_query, tables):
+    matched_tables = []
+    for table in tables:
+        if table.lower() in user_query.lower():
+            matched_tables.append(table)
+    return matched_tables
+
+
 def execute_query(sql_query):
     start_time = time.time()
 
@@ -130,19 +131,40 @@ def execute_query(sql_query):
 # -----------------------------
 # USER INPUT
 # -----------------------------
-user_query = st.text_input("Ask a question about your database (multi-table supported):")
+user_query = st.text_input("Ask a question about your database:")
 
 if st.button("Generate SQL") and user_query:
+
+    matched_tables = detect_tables_in_query(user_query, tables)
+
+    # Multi-table case
+    if len(matched_tables) > 1:
+        schema_context = ""
+        for table in matched_tables:
+            schema_context += f"\nTable: {table}\nColumns:\n"
+            for col in inspector.get_columns(table):
+                schema_context += f"- {col['name']}\n"
+
+        instruction = "Generate JOIN query if required."
+
+    # Single-table case
+    else:
+        schema_context = f"\nTable: {selected_table}\nColumns:\n"
+        for col in columns:
+            schema_context += f"- {col['name']}\n"
+
+        instruction = f"Generate query using ONLY table '{selected_table}'. Do NOT use JOIN."
 
     prompt = f"""
 You are a Microsoft SQL Server expert.
 
-Database Schema:
-{schema_info}
+Schema:
+{schema_context}
 
-Generate a valid T-SQL query.
-Use JOINs if multiple tables are required.
-Return ONLY SQL.
+Rules:
+- {instruction}
+- Return ONLY valid T-SQL.
+- Use TOP instead of LIMIT.
 
 User Question:
 {user_query}
@@ -155,6 +177,7 @@ User Question:
     optimized_sql = optimize_query(generated_sql)
 
     st.session_state.generated_sql = optimized_sql
+
 
 # -----------------------------
 # EDITABLE SQL + EXECUTION
@@ -190,6 +213,7 @@ if st.session_state.generated_sql:
             except Exception as e:
                 st.error(f"Execution Error: {str(e)}")
 
+
 # -----------------------------
 # CSV DOWNLOAD
 # -----------------------------
@@ -205,7 +229,7 @@ if st.session_state.result_df is not None:
     )
 
 # -----------------------------
-# SIDEBAR HISTORY
+# Sidebar History
 # -----------------------------
 st.sidebar.markdown("## 🕘 Prompt History")
 for q in st.session_state.history[-5:]:
