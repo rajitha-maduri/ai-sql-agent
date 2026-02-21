@@ -13,11 +13,11 @@ An enterprise-style AI-powered SQL assistant built using:
 This project demonstrates how to build a self-correcting, explainable AI SQL system without relying on cloud APIs.
 
 🚀 Features
-✅ Natural Language → SQL
+### ✅ Natural Language → SQL
 Ask business questions in plain English and automatically generate valid T-SQL.
 Example: "Get the most experienced employees from each department"
 
-Self-Healing SQL Execution
+### ✅ Self-Healing SQL Execution
 If a query fails:
 Captures SQL Server error
 Sends error back to LLM
@@ -25,24 +25,30 @@ Automatically fixes query
 Retries execution
 Displays correction log
 
-Safety Layer
+### ✅ Safety Layer
 Prevents destructive queries: DROP, DELETE, UPDATE, ALTER, TRUNCATE, INSERT
 
-Performance Optimizer
+### ✅ Performance Optimizer
 Automatically adds TOP 100 if query has no row limit to prevent full table scans.
 
-AI-Powered Query Analysis
+### ✅ AI-Powered Query Analysis
 After execution, the system provides:
 Query explanation
 Performance risk level (Low / Medium / High)
 Confidence score (0–100)
 
-Execution Monitoring
+### ✅Execution Monitoring
 Tracks query execution time
 Warns for large result sets
 
-Prompt History
+### ✅ Prompt History
 Stores user questions only, not raw SQL — improving auditability and UX clarity.
+
+### ✅ Multi-table JOIN Support
+AI can generate JOIN queries across multiple tables using full database schema awareness.
+
+### ✅ CSV Export
+Download query results directly as CSV for reporting and sharing.
 
 Architecture
 User Prompt
