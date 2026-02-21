@@ -1,6 +1,7 @@
 import streamlit as st
 import re
 import time
+import pandas as pd
 from sqlalchemy import create_engine, inspect, text
 from sqlalchemy.engine import URL
 from langchain_community.chat_models import ChatOllama
@@ -8,62 +9,82 @@ import os
 from dotenv import load_dotenv
 
 st.set_page_config(page_title="AI SQL Assistant", layout="wide")
+st.title("AI-Powered SQL Assistant")
 
-st.title("Enterprise AI SQL Assistant (Local - Phi3)")
-
+# -----------------------------
+# Load Environment
+# -----------------------------
 load_dotenv()
 
 if not os.getenv("DB_HOST") or not os.getenv("DB_NAME"):
     st.error("Database configuration missing in .env file.")
     st.stop()
 
-connection_url = URL.create(
-    "mssql+pyodbc",
-    host=os.getenv("DB_HOST"),
-    database=os.getenv("DB_NAME"),
-    query={
-        "driver": "ODBC Driver 17 for SQL Server",
-        "trusted_connection": "yes"
-    },
-)
+# -----------------------------
+# Cached Resources
+# -----------------------------
+@st.cache_resource
+def get_engine():
+    connection_url = URL.create(
+        "mssql+pyodbc",
+        host=os.getenv("DB_HOST"),
+        database=os.getenv("DB_NAME"),
+        query={
+            "driver": "ODBC Driver 17 for SQL Server",
+            "trusted_connection": "yes"
+        },
+    )
+    return create_engine(connection_url)
 
-engine = create_engine(connection_url)
+
+@st.cache_resource
+def get_llm():
+    return ChatOllama(model="phi3", temperature=0)
+
+
+@st.cache_data
+def get_schema():
+    inspector = inspect(engine)
+    schema_info = ""
+
+    for table in inspector.get_table_names():
+        schema_info += f"\nTable: {table}\nColumns:\n"
+        for col in inspector.get_columns(table):
+            schema_info += f"- {col['name']}\n"
+
+    return schema_info
+
+
+engine = get_engine()
+llm = get_llm()
+schema_info = get_schema()
 
 # -----------------------------
-# Local LLM
+# Sidebar
 # -----------------------------
-llm = ChatOllama(model="phi3", temperature=0)
-
-# -----------------------------
-# Sidebar - Database Explorer
-# -----------------------------
+st.sidebar.title("📂 Database Tables")
 inspector = inspect(engine)
 tables = inspector.get_table_names()
-if not tables:
-    st.error("No tables found in database.")
-    st.stop()
 
-st.sidebar.title("📂 Database Explorer")
-
-selected_table = st.sidebar.selectbox("Select Table", tables)
-columns = inspector.get_columns(selected_table)
-
-with st.sidebar.expander(f"📄 Columns in {selected_table}", expanded=True):
-    for col in columns:
-        st.write(f"- {col['name']} ({col['type']})")
+for table in tables:
+    with st.sidebar.expander(table):
+        for col in inspector.get_columns(table):
+            st.write(f"- {col['name']}")
 
 # -----------------------------
-# Query History (Store Prompt)
+# Session State
 # -----------------------------
 if "history" not in st.session_state:
     st.session_state.history = []
 
-st.sidebar.markdown("## 🕘 Prompt History")
-for q in st.session_state.history[-5:]:
-    st.sidebar.write(f"- {q}")
+if "generated_sql" not in st.session_state:
+    st.session_state.generated_sql = ""
+
+if "result_df" not in st.session_state:
+    st.session_state.result_df = None
 
 # -----------------------------
-# Helper: Clean SQL
+# Helper Functions
 # -----------------------------
 def clean_model_sql(raw_output):
     clean_sql = re.sub(r"```sql|```", "", raw_output)
@@ -74,9 +95,7 @@ def clean_model_sql(raw_output):
     )
     return match.group(0).strip() if match else clean_sql.strip()
 
-# -----------------------------
-# Performance Optimizer
-# -----------------------------
+
 def optimize_query(sql_query):
     if "TOP" not in sql_query.upper() and "COUNT" not in sql_query.upper():
         sql_query = re.sub(
@@ -88,138 +107,106 @@ def optimize_query(sql_query):
         )
     return sql_query
 
-# -----------------------------
-# Execution with Retry
-# -----------------------------
-def execute_with_retry(sql_query, max_retries=2):
-    correction_log = []
 
-    for attempt in range(1, max_retries + 2):
+def execute_query(sql_query):
+    start_time = time.time()
 
-        st.info(f"🔄 Attempt {attempt}")
+    with engine.connect() as conn:
+        result = conn.execute(text(sql_query))
+        rows = result.fetchmany(1001)
+        cols = result.keys()
 
-        try:
-            start_time = time.time()
+    exec_time = round(time.time() - start_time, 3)
 
-            with engine.connect() as conn:
-                result = conn.execute(text(sql_query))
-                rows = result.fetchmany(1001)
+    df = pd.DataFrame(rows, columns=cols)
 
-            if len(rows) > 1000:
-                st.warning("Large result set returned. Showing first 1000 rows.")
-                rows = rows[:1000]
-                
-                exec_time = round(time.time() - start_time, 3)
+    if len(df) > 1000:
+        st.warning("Large result set returned. Showing first 1000 rows.")
+        df = df.head(1000)
 
-            # Explain & Confidence
-            explain_prompt = f"""
-                Explain this SQL query and analyze performance risk.
+    return df, exec_time
 
-                SQL:
-                {sql_query}
-
-                Return format:
-                Explanation: <text>
-                Performance: <low/medium/high>
-                Confidence: <0-100>
-            """
-
-            explanation = llm.invoke(explain_prompt).content.strip()
-
-            return rows, None, None, correction_log, explanation, exec_time
-
-        except Exception as e:
-            error_message = str(e)
-
-            if attempt > max_retries:
-                return None, None, error_message, correction_log, None, None
-
-            st.warning("❌ Query failed. Asking AI to fix it...")
-
-            fix_prompt = f"""
-                Fix this SQL Server query.
-
-                SQL:
-                {sql_query}
-
-                Error:
-                {error_message}
-
-                Return ONLY corrected SQL.
-            """
-
-            corrected = llm.invoke(fix_prompt).content.strip()
-            corrected_sql = clean_model_sql(corrected)
-
-            correction_log.append({
-                "attempt": attempt,
-                "error": error_message,
-                "corrected_sql": corrected_sql
-            })
-
-            sql_query = corrected_sql
-
-    return None, None, "Unexpected failure", correction_log, None, None
 
 # -----------------------------
-# User Input
+# USER INPUT
 # -----------------------------
-user_query = st.text_input("Ask a question about the selected table:")
+user_query = st.text_input("Ask a question about your database (multi-table supported):")
 
-if user_query:
-
-    schema_info = f"Table: {selected_table}\nColumns:\n"
-    for col in columns:
-        schema_info += f"- {col['name']}\n"
+if st.button("Generate SQL") and user_query:
 
     prompt = f"""
-        You are a SQL Server expert.
+You are a Microsoft SQL Server expert.
 
-        Schema:
-        {schema_info}
+Database Schema:
+{schema_info}
 
-        Generate a valid T-SQL query.
+Generate a valid T-SQL query.
+Use JOINs if multiple tables are required.
+Return ONLY SQL.
 
-        Return ONLY SQL.
-        User Question:
-        {user_query}
-    """
+User Question:
+{user_query}
+"""
 
-    raw_output = llm.invoke(prompt).content.strip()
+    with st.spinner("Generating SQL using AI..."):
+        raw_output = llm.invoke(prompt).content.strip()
+
     generated_sql = clean_model_sql(raw_output)
     optimized_sql = optimize_query(generated_sql)
 
-    st.subheader("Editable SQL")
-    editable_sql = st.text_area("Modify if needed:", value=optimized_sql, height=150)
+    st.session_state.generated_sql = optimized_sql
 
-    # Safety Layer
+# -----------------------------
+# EDITABLE SQL + EXECUTION
+# -----------------------------
+if st.session_state.generated_sql:
+
+    st.subheader("Editable SQL")
+
+    editable_sql = st.text_area(
+        "Modify if needed:",
+        value=st.session_state.generated_sql,
+        height=150
+    )
+
     forbidden = ["DROP", "DELETE", "TRUNCATE", "ALTER", "UPDATE", "INSERT"]
+
     if any(word in editable_sql.upper() for word in forbidden):
         st.error("⚠ Destructive queries blocked.")
     else:
-        if st.button("▶ Execute Query"):
+        if st.button("Execute Query"):
 
-            rows, cols, error, correction_log, explanation, exec_time = execute_with_retry(editable_sql)
+            try:
+                with st.spinner("Executing query..."):
+                    df, exec_time = execute_query(editable_sql)
 
-            # Store USER PROMPT
-            st.session_state.history.append(user_query)
+                st.session_state.result_df = df
+                st.session_state.history.append(user_query)
 
-            # Show correction log
-            if correction_log:
-                st.subheader("🛠 Correction Log")
-                for log in correction_log:
-                    st.markdown(f"Attempt {log['attempt']}")
-                    st.error(log["error"])
-                    st.code(log["corrected_sql"], language="sql")
-
-            if error:
-                st.error(error)
-            else:
                 st.subheader("Query Result")
-                st.dataframe(rows, use_container_width=True)
-
+                st.dataframe(df, use_container_width=True)
                 st.success(f"Execution Time: {exec_time} sec")
 
-                if explanation:
-                    st.subheader("AI Analysis")
-                    st.write(explanation)
+            except Exception as e:
+                st.error(f"Execution Error: {str(e)}")
+
+# -----------------------------
+# CSV DOWNLOAD
+# -----------------------------
+if st.session_state.result_df is not None:
+
+    csv_data = st.session_state.result_df.to_csv(index=False).encode("utf-8")
+
+    st.download_button(
+        label="⬇ Download Result as CSV",
+        data=csv_data,
+        file_name="query_result.csv",
+        mime="text/csv"
+    )
+
+# -----------------------------
+# SIDEBAR HISTORY
+# -----------------------------
+st.sidebar.markdown("## 🕘 Prompt History")
+for q in st.session_state.history[-5:]:
+    st.sidebar.write(f"- {q}")
